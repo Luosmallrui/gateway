@@ -254,14 +254,14 @@ func TestGetEnvFromHeader(t *testing.T) {
 	req.Header.Set("X-Env", "canary")
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = req
-	env := getEnvFromHeader(c)
+	env := getEnvFromHeader(c, defaultEnv)
 	if env != "canary" {
 		t.Errorf("expected 'canary', got %q", env)
 	}
 	req2 := httptest.NewRequest("GET", "/", nil)
 	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c2.Request = req2
-	env = getEnvFromHeader(c2)
+	env = getEnvFromHeader(c2, defaultEnv)
 	if env != defaultEnv {
 		t.Errorf("expected %q, got %q", defaultEnv, env)
 	}

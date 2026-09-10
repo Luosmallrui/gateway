@@ -28,7 +28,11 @@ func (cb *WeightedRoundRobin) Type() string {
 type WeightedRoundRobin struct {
 	rules  map[string][]TargetWeight // 预定义的路径到加权目标的映射规则
 	states map[string]*wrrState      // 每个路径的运行时状态
-	mu     sync.Mutex                // 确保状态更新的线程安全
+	// fallbackCounts 记录"无匹配预定义规则"路径的简单轮询计数器。
+	// 历史实现里该计数器只在 state 非 nil 时才递增，state 为 nil 时永远返回 targets[0]，
+	// 导致未知路径完全失去轮询能力，这里用独立的 map 修正。
+	fallbackCounts map[string]int
+	mu             sync.Mutex // 确保状态更新的线程安全
 }
 
 // wrrState 保存加权轮询选择的状态
@@ -42,8 +46,9 @@ type wrrState struct {
 // NewWeightedRoundRobin 创建并初始化 WeightedRoundRobin 实例
 func NewWeightedRoundRobin(rules map[string][]TargetWeight) *WeightedRoundRobin {
 	wrr := &WeightedRoundRobin{
-		rules:  rules,
-		states: make(map[string]*wrrState),
+		rules:          rules,
+		states:         make(map[string]*wrrState),
+		fallbackCounts: make(map[string]int),
 	}
 
 	// 根据预定义规则初始化状态
@@ -96,62 +101,56 @@ func (wrr *WeightedRoundRobin) SelectTarget(targets []string, req *http.Request)
 	// 尝试使用预定义的加权规则
 	path := req.URL.Path
 	state, ok := wrr.states[path]
-	if !ok || len(state.targets) == 0 {
-		// 如果没有预定义规则，回退到简单轮询
-		count := 0
-		if state != nil {
-			count = state.currentCount
-			state.currentCount = (state.currentCount + 1) % len(targets)
+	if ok && len(state.targets) > 0 {
+		// 关键修复：只能在调用方传入的候选 targets 范围内选择。
+		// 上游代理在灰度发布场景下会先按环境（stable/canary）过滤规则，
+		// 再把过滤后的目标列表传进来。历史实现直接使用 state.targets
+		// （配置中的完整规则集），完全忽略传入的 targets，导致：
+		//   1. 携带 X-Env: canary 的请求可能被转发到 stable 节点；
+		//   2. stable 流量在权重轮转到 canary 节点时发生灰度泄漏。
+		allowed := make(map[string]struct{}, len(targets))
+		for _, t := range targets {
+			allowed[t] = struct{}{}
 		}
-		target := targets[count%len(targets)]
-		span.SetAttributes(attribute.String("selected_target", target))
-		logger.Debug("Selected target using simple round-robin fallback",
-			zap.String("path", path),
-			zap.String("target", target))
-		return target
-	}
 
-	// 加权轮询选择
-	if state.totalWeight == 0 {
-		logger.Warn("Total weight is zero, unable to select target",
-			zap.String("path", path))
-		return ""
-	}
-
-	// 递增计数器并计算在总权重中的位置
-	state.currentCount++
-	current := state.currentCount % state.totalWeight
-	cumulativeWeight := 0
-
-	// 根据累计权重选择目标
-	for i, weight := range state.weights {
-		cumulativeWeight += weight
-		if current < cumulativeWeight {
-			target := state.targets[i]
-			span.SetAttributes(attribute.String("selected_target", target))
-			logger.Debug("Selected target using weighted round-robin",
-				zap.String("path", path),
-				zap.String("target", target),
-				zap.Int("weight", weight))
-			return target
+		// 收集"在候选范围内"的规则索引及对应的有效总权重
+		var validIdx []int
+		effectiveTotal := 0
+		for i, target := range state.targets {
+			if _, ok := allowed[target]; ok {
+				validIdx = append(validIdx, i)
+				effectiveTotal += state.weights[i]
+			}
 		}
+
+		if effectiveTotal > 0 {
+			// 加权轮询选择（块式分配：按权重占比依次连续分配）
+			state.currentCount++
+			current := state.currentCount % effectiveTotal
+			cumulativeWeight := 0
+			for _, i := range validIdx {
+				cumulativeWeight += state.weights[i]
+				if current < cumulativeWeight {
+					target := state.targets[i]
+					span.SetAttributes(attribute.String("selected_target", target))
+					logger.Debug("Selected target using weighted round-robin",
+						zap.String("path", path),
+						zap.String("target", target),
+						zap.Int("weight", state.weights[i]))
+					return target
+				}
+			}
+		}
+		// 候选目标与预定义规则无交集（或有效权重为 0）时，
+		// 落入下方的简单轮询兜底逻辑
 	}
 
-	/**
-	target1: 1
-	target2: 2
-	target3: 3
-	totalWeight: 6 ( 1 + 2 + 3 )
-	currentCount     | -1 0 1 2 3 4 5 6 7 8 9 10 11 12 13 ...
-	current          |    0 1 2 3 4 5 0 1 2 3 4 5 0  1  2 ...
-	cumulativeWeight |    1 3 3 6 6 6 1 3 3 6 6 6 1  3  3
-	选择对象          |    1 2 2 3 3 3 1 2 2 3 3 3 1  2  2 ...
-	*/
-
-	// 回退到第一个目标（正常情况下不会发生，除非权重配置错误）
-	target := state.targets[0]
+	// 简单轮询兜底：无预定义规则或规则与候选目标无交集时使用
+	count := wrr.fallbackCounts[path]
+	wrr.fallbackCounts[path] = count + 1
+	target := targets[count%len(targets)]
 	span.SetAttributes(attribute.String("selected_target", target))
-	logger.Debug("Selected fallback target due to weight calculation",
+	logger.Debug("Selected target using simple round-robin fallback",
 		zap.String("path", path),
 		zap.String("target", target))
 	return target

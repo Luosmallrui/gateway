@@ -150,24 +150,26 @@ func LeakyBucketRateLimit() gin.HandlerFunc {
 			return
 		}
 
-		// 检查IP限流（这里假设配置中增加了IP限流规则）
+		// 检查 IP 维度限流：仅当 ip_limits 中存在命中（且启用）的规则时才生效。
+		// 历史实现无视配置、对所有 IP 硬编码"全局一半"的限额，此处改为尊重配置；
+		// 未配置规则的 IP 不创建维度限流器，只受全局限流约束。
 		clientIP := c.ClientIP()
-		ipQPS := cfg.Traffic.RateLimit.QPS / 2 // 示例：IP限流为全局的一半
-		ipBurst := cfg.Traffic.RateLimit.Burst / 2
-		ipLimiter := mdl.getOrCreateLimiter("ip", clientIP, ipQPS, ipBurst)
-		if !ipLimiter.Allow() {
-			rejectRequest(c, span, "ip", clientIP, ipQPS, ipBurst)
-			return
+		if ipRule, ok := findIPLimit(cfg, clientIP); ok {
+			ipLimiter := mdl.getOrCreateLimiter("ip", clientIP, ipRule.QPS, ipRule.Burst)
+			if !ipLimiter.Allow() {
+				rejectRequest(c, span, "ip", clientIP, ipRule.QPS, ipRule.Burst)
+				return
+			}
 		}
 
-		// 检查路由限流（这里假设配置中增加了路由限流规则）
+		// 检查路由维度限流：规则来源同上，取自 route_limits 配置表
 		route := c.Request.URL.Path
-		routeQPS := cfg.Traffic.RateLimit.QPS // 示例：使用全局QPS
-		routeBurst := cfg.Traffic.RateLimit.Burst
-		routeLimiter := mdl.getOrCreateLimiter("route", route, routeQPS, routeBurst)
-		if !routeLimiter.Allow() {
-			rejectRequest(c, span, "route", route, routeQPS, routeBurst)
-			return
+		if routeRule, ok := findRouteLimit(cfg, route); ok {
+			routeLimiter := mdl.getOrCreateLimiter("route", route, routeRule.QPS, routeRule.Burst)
+			if !routeLimiter.Allow() {
+				rejectRequest(c, span, "route", route, routeRule.QPS, routeRule.Burst)
+				return
+			}
 		}
 
 		span.SetStatus(codes.Ok, "Request allowed by leaky bucket")

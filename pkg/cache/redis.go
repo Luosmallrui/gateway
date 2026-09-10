@@ -16,6 +16,11 @@ import (
 var Client *redis.Client
 
 // Init 初始化 Redis 客户端
+//
+// 连接失败时不再 panic：缓存相关函数（CheckCache/SetCache/IncrementRequestCount
+// 等）均已对 Client == nil 做了判空降级，因此这里仅记录错误并把 Client 置空，
+// 让网关在"无 Redis"的降级模式下继续启动和转发流量——Redis 对网关是可选依赖，
+// 不应因为缓存不可用而拖垮整个入口。
 func Init(cfg *config.Config) {
 	Client = redis.NewClient(&redis.Options{
 		Addr:     cfg.Cache.Addr,     // Redis 地址
@@ -27,8 +32,10 @@ func Init(cfg *config.Config) {
 	ctx := context.Background()
 	_, err := Client.Ping(ctx).Result()
 	if err != nil {
-		logger.Error("Failed to connect to Redis", zap.Error(err), zap.String("addr", cfg.Cache.Addr))
-		panic(err)
+		logger.Error("Failed to connect to Redis, gateway will run in degraded mode without cache",
+			zap.Error(err), zap.String("addr", cfg.Cache.Addr))
+		Client = nil // 置空以触发各缓存函数的降级分支
+		return
 	}
 	logger.Info("Redis connected successfully", zap.String("addr", cfg.Cache.Addr))
 }

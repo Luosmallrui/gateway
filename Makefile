@@ -40,6 +40,13 @@ build: deps build-plugins
 	@mkdir -p $(BIN_DIR)
 	$(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(BINARY_NAME) $(CMD_DIR)/main.go
 
+# Windows 的 Go 工具链不支持 -buildmode=plugin（无法产出 .so 插件），
+# 在 Windows 上跳过插件编译，避免整个 build 目标失败
+ifeq ($(OS),Windows_NT)
+.PHONY: build-plugins
+build-plugins:
+	@echo "Skipping plugin build: -buildmode=plugin is not supported on Windows"
+else
 .PHONY: build-plugins
 build-plugins:
 	@echo "Building plugins..."
@@ -50,6 +57,7 @@ build-plugins:
 		fi \
 	done
 	@echo "Plugins built successfully"
+endif
 
 # 运行项目
 .PHONY: run

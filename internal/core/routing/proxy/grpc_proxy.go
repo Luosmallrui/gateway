@@ -78,7 +78,7 @@ func SetupGRPCProxy(cfg *config.Config, r gin.IRouter) {
 		}
 
 		// 处理带有上下文传播的传入请求
-		r.Any(route, func(c *gin.Context) {
+		handler := func(c *gin.Context) {
 			ctx, span := grpcTracer.Start(c.Request.Context(), "GRPCProxy.Handle",
 				trace.WithAttributes(
 					attribute.String("http.method", c.Request.Method),
@@ -132,7 +132,23 @@ func SetupGRPCProxy(cfg *config.Config, r gin.IRouter) {
 			duration := time.Since(start).Seconds()
 			observability.RequestDuration.WithLabelValues(c.Request.Method, c.Request.URL.Path).Observe(duration)
 			span.SetStatus(codes.Ok, "gRPC proxy completed successfully")
-		})
+		}
+		r.Any(route, handler)
+
+		// 关键修复：为带通配符的路由（如 "/api/v2/hello/*path"）额外注册
+		// 去掉通配符后的精确路径（"/api/v2/hello"）。
+		// 否则 POST /grpc/api/v2/hello 这种不带尾斜杠的请求无法匹配通配符路由，
+		// 会被 Gin 的 RedirectTrailingSlash 机制 307 重定向到 ".../hello/"，
+		// 客户端（curl、部分 SDK）默认不跟随 POST 重定向，表现为"POST 无响应"。
+		if idx := strings.Index(route, "*"); idx > 0 {
+			exactRoute := strings.TrimSuffix(route[:idx], "/")
+			if exactRoute != "" {
+				r.Any(exactRoute, handler)
+				logger.Info("Registered exact gRPC route for wildcard path",
+					zap.String("exactRoute", exactRoute),
+					zap.String("wildcardRoute", route))
+			}
+		}
 		logger.Info("gRPC proxy route configured successfully",
 			zap.String("path", route))
 	}

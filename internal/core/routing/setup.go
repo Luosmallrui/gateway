@@ -18,9 +18,27 @@ func isRegexPattern(path string) bool {
 	return strings.ContainsAny(path, ".*+?()|[]^$\\")
 }
 
+// normalizeEngine 归一化路由引擎名称，兼容常见的书写变体。
+// 配置文件中的 engine 字段曾写作 "trie_regex"，而代码只识别 "trie-regexp" /
+// "trie_regexp"，导致引擎静默回退为 Gin。统一在此归一化，避免此类拼写漂移。
+func normalizeEngine(engine string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "trie":
+		return "trie"
+	case "trie-regexp", "trie_regexp", "trie-regex", "trie_regex":
+		return "trie-regexp"
+	case "regexp", "regex":
+		return "regexp"
+	case "gin", "":
+		return "gin"
+	default:
+		return ""
+	}
+}
+
 // validateRules 验证路由规则与配置的引擎兼容性
 func validateRules(cfg *config.Config) {
-	engine := cfg.Routing.Engine
+	engine := normalizeEngine(cfg.Routing.Engine)
 	rules := cfg.Routing.Rules
 
 	for path, pathEndpoints := range rules {
@@ -55,13 +73,14 @@ func Setup(protected gin.IRouter, httpProxy *proxy.HTTPProxy, cfg *config.Config
 		zap.Any("rules", cfg.Routing.Rules))
 	validateRules(cfg)
 
-	// 根据配置选择并初始化适当的路由引擎
+	// 根据配置选择并初始化适当的路由引擎（名称先归一化，兼容书写变体）
+	engine := normalizeEngine(cfg.Routing.Engine)
 	var router internalrouter.Router
-	switch cfg.Routing.Engine {
+	switch engine {
 	case "trie":
 		router = internalrouter.NewTrieRouter()
 		logger.Info("Initialized Trie routing engine")
-	case "trie-regexp", "trie_regexp": // 支持连字符和下划线两种变体
+	case "trie-regexp":
 		router = internalrouter.NewTrieRegexpRouter()
 		logger.Info("Initialized Trie-Regexp routing engine")
 	case "regexp":
@@ -73,12 +92,30 @@ func Setup(protected gin.IRouter, httpProxy *proxy.HTTPProxy, cfg *config.Config
 	default:
 		logger.Warn("Unknown routing engine specified, defaulting to Gin",
 			zap.String("engine", cfg.Routing.Engine))
+		engine = "gin"
 		router = internalrouter.NewGinRouter()
 	}
 
-	// 为 gRPC 和 WebSocket 路由创建分组，使用配置中的前缀
+	// 为 gRPC 路由创建分组，使用配置中的前缀。
+	// gRPC 保留前缀的原因：transcoding 的对外路径由 proto 注解（如 /api/v2/hello）
+	// 固定生成，需要一个 /grpc 命名空间避免与普通 HTTP 路由冲突。
+	// 注意该分组在下方 router.Setup 之前创建：Gin 中分组创建时会快照父组的
+	// 中间件链，因此 gRPC 路由不会受到 trie 系引擎匹配中间件的影响。
 	grpcGroup := protected.Group(cfg.GRPC.Prefix)
-	wsGroup := protected.Group(cfg.WebSocket.Prefix)
+
+	// WebSocket 路由直接按字面路径注册，不再拼接 prefix 分组。
+	// 理由（与 Kong/APISIX/Envoy 等主流网关一致）：路由规则中的路径即对外契约，
+	// 客户端直连 /ws/chat 即可；协议识别依赖规则里的 protocol: websocket 字段，
+	// 隐藏的 prefix 拼接只会让"配置的路径"和"实际可访问的路径"不一致。
+	//
+	// 注意注册时机：必须在 router.Setup 之前完成。trie/trie-regexp/regexp 引擎
+	// 会在 protected 上 Use 一个"匹配不到就 404"的路由匹配中间件，Gin 的 Use
+	// 只影响其之后注册的路由，先于 Use 注册的 WebSocket 路由才能绕过该中间件。
+	if cfg.WebSocket.Enabled && len(cfg.Routing.GetWebSocketRules()) > 0 {
+		wsProxy := proxy.NewWebSocketProxy(cfg)
+		wsProxy.SetupWebSocketProxy(protected, cfg)
+		logger.Info("WebSocket proxy configured successfully")
+	}
 
 	// 配置 HTTP 路由
 	router.Setup(protected, httpProxy, cfg)
@@ -88,16 +125,9 @@ func Setup(protected gin.IRouter, httpProxy *proxy.HTTPProxy, cfg *config.Config
 		proxy.SetupGRPCProxy(cfg, grpcGroup)
 	}
 
-	// 如果启用且存在规则，配置 WebSocket 代理
-	if cfg.WebSocket.Enabled && len(cfg.Routing.GetWebSocketRules()) > 0 {
-		wsProxy := proxy.NewWebSocketProxy(cfg)
-		wsProxy.SetupWebSocketProxy(wsGroup, cfg)
-		logger.Info("WebSocket proxy configured successfully")
-	}
-
 	// 为特定引擎中的动态路由注册空处理器
-	switch cfg.Routing.Engine {
-	case "trie", "trie_regexp", "regexp":
+	switch engine {
+	case "trie", "trie-regexp", "regexp":
 		for p := range cfg.Routing.GetHTTPRules() {
 			// 空处理器依赖特定 Router 实现中的中间件
 			protected.Any(p, func(c *gin.Context) {})

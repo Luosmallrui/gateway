@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,6 +43,28 @@ var (
 	server    *Server      // 全局 Server 实例
 )
 
+// atomicHandler 是一个可原子替换内部 Handler 的 http.Handler。
+//
+// 背景：配置热更新（refreshConfig）会在一个全新的 Gin Engine 上重建中间件与路由，
+// 但 HTTP 服务启动后持有的始终是启动时的那个 Engine 实例，导致新路由
+// （例如通过 /api/routes/add 动态添加的路由）注册到了"无人服务"的 Engine 上，
+// 热更新看似成功实则完全不生效（请求 404）。
+// 通过让 http.Server 持有本结构体、内部用 atomic.Value 指向当前 Engine，
+// 配置刷新时只需替换指针即可让新路由立即生效，且对并发请求安全。
+type atomicHandler struct {
+	handler atomic.Value // 存储 *gin.Engine
+}
+
+// Store 原子地替换当前服务的 Handler
+func (a *atomicHandler) Store(h *gin.Engine) {
+	a.handler.Store(h)
+}
+
+// ServeHTTP 将请求转发给当前生效的 Gin Engine
+func (a *atomicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.handler.Load().(*gin.Engine).ServeHTTP(w, r)
+}
+
 func main() {
 	configMgr := config.InitConfig() // 初始化配置管理器
 	server = initServer(configMgr)   // 初始化服务
@@ -57,6 +80,8 @@ type Server struct {
 	TracingCleanup func(context.Context) error // 分布式追踪清理函数
 	LoadBalancer   loadbalancer.LoadBalancer   // 负载均衡器
 	HTTPProxy      *proxy.HTTPProxy            // HTTP 代理
+	Handler        *atomicHandler              // 可热替换的请求处理器（热更新生效的关键）
+	HTTPServer     *http.Server                // 底层 HTTP 服务实例（用于优雅关闭）
 }
 
 // initServer 初始化服务实例
@@ -80,6 +105,7 @@ func initServer(configMgr *config.ConfigManager) *Server {
 	s := &Server{
 		Router:    setupGinRouter(cfg), // 设置 Gin 路由器
 		ConfigMgr: configMgr,
+		Handler:   &atomicHandler{}, // 可热替换的处理器，配合配置热更新使用
 	}
 
 	// 如果启用了 RBAC 认证，则初始化 RBAC
@@ -89,6 +115,9 @@ func initServer(configMgr *config.ConfigManager) *Server {
 	s.setupMiddleware(cfg) // 配置中间件
 	s.setupHTTPProxy(cfg)  // 配置 HTTP 代理
 	s.setupRoutes(cfg)     // 配置路由
+
+	// 将初始 Engine 发布为当前生效的处理器
+	s.Handler.Store(s.Router)
 
 	return s
 }
@@ -415,13 +444,28 @@ func (s *Server) setupHTTPProxy(cfg *config.Config) {
 }
 
 // refreshConfig 刷新配置
+//
+// 刷新流程：在新的 Gin Engine 上重建中间件与路由（Gin 不支持在
+// 已注册路由的 Engine 上重复注册同名路由，重复注册会直接 panic，
+// 因此必须整体重建），重建完成后通过 atomicHandler 原子切换，
+// 使新配置（包括动态添加的路由）立即对线上流量生效。
 func refreshConfig(server *Server, configMgr *config.ConfigManager) {
 	for newCfg := range configMgr.ConfigChan {
 		logger.Info("正在刷新服务配置")
-		server.setupMiddleware(newCfg)
-		server.setupRoutes(newCfg)
-		server.HTTPProxy.RefreshLoadBalancer(newCfg)
-		health.GetGlobalHealthChecker().RefreshTargets(newCfg)
+
+		// 先释放旧的追踪提供者，避免每次刷新都泄漏一个 TracerProvider
+		if server.TracingCleanup != nil {
+			if err := server.TracingCleanup(context.Background()); err != nil {
+				logger.Warn("关闭旧追踪提供者失败", zap.Error(err))
+			}
+			server.TracingCleanup = nil
+		}
+
+		server.setupMiddleware(newCfg)              // 在新 Engine 上重建中间件链
+		server.setupRoutes(newCfg)                  // 在新 Engine 上重建全部路由
+		server.Handler.Store(server.Router)         // 原子切换，新路由即刻生效
+		server.HTTPProxy.RefreshLoadBalancer(newCfg) // 刷新负载均衡器
+		health.GetGlobalHealthChecker().RefreshTargets(newCfg) // 刷新健康检查目标
 		logger.Info("服务配置刷新成功")
 	}
 }
@@ -433,8 +477,15 @@ func (s *Server) start() {
 
 	listenAddr := ":" + cfg.Server.Port
 	logger.Info("服务开始监听", zap.String("address", listenAddr))
+
+	// 使用显式的 http.Server（而非 gin 的 Run 方法），Handler 指向可热替换的
+	// atomicHandler：这样配置刷新后重建的 Gin Engine 才能真正接管流量。
+	s.HTTPServer = &http.Server{
+		Addr:    listenAddr,
+		Handler: s.Handler,
+	}
 	go func() {
-		if err := s.Router.Run(listenAddr); err != nil {
+		if err := s.HTTPServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("启动服务失败", zap.Error(err))
 			os.Exit(1)
 		}
@@ -472,6 +523,15 @@ func (s *Server) gracefulShutdown() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	logger.Info("正在关闭服务...")
+
+	// 先关闭 HTTP 服务，等待存量请求处理完毕（最多宽限 5 秒）
+	if s.HTTPServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.HTTPServer.Shutdown(ctx); err != nil {
+			logger.Error("关闭 HTTP 服务失败", zap.Error(err))
+		}
+	}
 
 	if s.TracingCleanup != nil {
 		if err := s.TracingCleanup(context.Background()); err != nil {
@@ -522,7 +582,9 @@ func (s *Server) getUnhealthyTargets() []string {
 func (s *Server) getCachedPathStats(backendStats []health.TargetStatus) []*cache.PathCount {
 
 	var paths []string
-	for path := range config.GetConfig().Routing.Rules {
+	// 通过 ConfigMgr 获取当前生效配置，而不是包级全局变量，
+	// 保证配置热更新后统计口径与新配置一致
+	for path := range s.ConfigMgr.GetConfig().Routing.Rules {
 		paths = append(paths, path)
 	}
 

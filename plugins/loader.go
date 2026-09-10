@@ -33,6 +33,14 @@ func LoadPlugins(r gin.IRouter, cfg *config.Config) {
 	// 读取插件目录
 	files, err := os.ReadDir(pluginDir)
 	if err != nil {
+		// 插件目录不存在不算错误：插件是可选能力（例如 Windows 平台不支持
+		// -buildmode=plugin，无法产出 .so 文件），降级为 Warn 并跳过加载，
+		// 避免启动日志中出现误导性的 Error
+		if os.IsNotExist(err) {
+			logger.Warn("Plugin directory does not exist, skipping plugin loading",
+				zap.String("dir", pluginDir))
+			return
+		}
 		logger.Error("Failed to read plugin directory",
 			zap.String("dir", pluginDir),
 			zap.Error(err))

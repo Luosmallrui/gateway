@@ -105,22 +105,23 @@ func TokenBucketRateLimit() gin.HandlerFunc {
 			}
 		}
 
-		// 检查IP限流
+		// 检查 IP 维度限流：仅当 ip_limits 中存在命中（且启用）的规则时才生效，
+		// 不再对所有 IP 硬编码"全局一半"的限额（历史实现完全不读配置表）
 		clientIP := c.ClientIP()
-		ipQPS := cfg.Traffic.RateLimit.QPS / 2
-		ipBurst := cfg.Traffic.RateLimit.Burst / 2
-		ipLimiter := mdt.getOrCreateLimiter("ip", clientIP, ipQPS, ipBurst)
-		if !checkLimit(ipLimiter, c, span, "ip", clientIP) {
-			return
+		if ipRule, ok := findIPLimit(cfg, clientIP); ok {
+			ipLimiter := mdt.getOrCreateLimiter("ip", clientIP, ipRule.QPS, ipRule.Burst)
+			if !checkLimit(ipLimiter, c, span, "ip", clientIP) {
+				return
+			}
 		}
 
-		// 检查路由限流
+		// 检查路由维度限流：规则取自 route_limits 配置表，未命中则跳过该维度
 		route := c.Request.URL.Path
-		routeQPS := cfg.Traffic.RateLimit.QPS
-		routeBurst := cfg.Traffic.RateLimit.Burst
-		routeLimiter := mdt.getOrCreateLimiter("route", route, routeQPS, routeBurst)
-		if !checkLimit(routeLimiter, c, span, "route", route) {
-			return
+		if routeRule, ok := findRouteLimit(cfg, route); ok {
+			routeLimiter := mdt.getOrCreateLimiter("route", route, routeRule.QPS, routeRule.Burst)
+			if !checkLimit(routeLimiter, c, span, "route", route) {
+				return
+			}
 		}
 
 		span.SetStatus(codes.Ok, "Request allowed by token bucket")

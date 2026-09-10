@@ -6,7 +6,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/penwyp/mini-gateway/pkg/util"
 
@@ -24,8 +23,8 @@ import (
 )
 
 const (
-	defaultEnv = "stable" // 默认环境
-	canaryEnv  = "canary" // 金丝雀环境
+	defaultEnv = "stable" // 默认环境（灰度逻辑实际使用配置值，此处仅作兜底）
+	canaryEnv  = "canary" // 金丝雀环境（用于向 canary 目标转发时附加 X-Env 头）
 )
 
 // httpTracer 为 HTTP 代理初始化追踪器
@@ -121,7 +120,7 @@ func (hp *HTTPProxy) CreateHTTPHandler(rules config.RoutingRules) gin.HandlerFun
 		c.Request = c.Request.WithContext(ctx)
 		target, selectedEnv := hp.getSelectTarget(c, rules)
 		if target == "" {
-			handleNoTarget(c, span, c.Request.URL.Path, getEnvFromHeader(c))
+			handleNoTarget(c, span, c.Request.URL.Path, getEnvFromHeader(c, config.GetConfig().Routing.Grayscale.DefaultEnv))
 			return
 		}
 
@@ -217,16 +216,26 @@ func logPoolStatus(enabled bool) {
 		zap.String("status", status))
 }
 
-// getEnvFromHeader 从请求头中获取环境信息
-func getEnvFromHeader(c *gin.Context) string {
+// getEnvFromHeader 从请求头中获取环境信息；未携带时回落到配置的默认环境
+func getEnvFromHeader(c *gin.Context, fallback string) string {
 	if env := c.GetHeader("X-Env"); env != "" {
 		return env
 	}
-	return defaultEnv
+	return fallback
 }
 
-// filterRules 根据环境过滤路由规则
-func (hp *HTTPProxy) filterRules(rules config.RoutingRules, env string) config.RoutingRules {
+// filterRules 根据请求环境过滤路由规则
+//
+// 灰度发布的核心语义：
+//   - 请求环境为 canary（灰度）时，只应在 canary 目标之间转发；
+//     若没有可用的 canary 目标，回退到全部规则，避免流量无处可去。
+//   - 请求环境为默认（稳定）环境时，必须排除 canary 目标，
+//     否则稳定流量会在负载均衡轮转中泄漏到灰度后端（历史 bug：
+//     旧实现对默认环境直接返回全部规则，导致权重轮转到 canary 节点）。
+//
+// canaryEnv 取自配置 grayscale.canaryEnv，不再使用硬编码常量，
+// 以支持自定义环境名。
+func (hp *HTTPProxy) filterRules(rules config.RoutingRules, env, canaryEnv string) config.RoutingRules {
 	filtered := hp.objectPool.GetRules(len(rules))
 	if env == canaryEnv {
 		for _, rule := range rules {
@@ -241,7 +250,20 @@ func (hp *HTTPProxy) filterRules(rules config.RoutingRules, env string) config.R
 		}
 		return filtered
 	}
-	return append(filtered, rules...)
+
+	// 默认（稳定）环境：排除 canary 规则，只转发到非灰度目标
+	for _, rule := range rules {
+		if rule.Env != canaryEnv {
+			filtered = append(filtered, rule)
+		}
+	}
+	if len(filtered) == 0 {
+		// 极端情况：该路径下全部都是 canary 规则，回退到全部规则保证可用性
+		logger.Warn("No non-canary targets available for default env, falling back to all rules",
+			zap.String("env", env))
+		return rules
+	}
+	return filtered
 }
 
 // extractTargets 从规则中提取目标列表
@@ -269,8 +291,8 @@ func (hp *HTTPProxy) selectTarget(c *gin.Context, rules config.RoutingRules) (st
 		return hp.selectWithLoadBalancer(c, rules)
 	}
 
-	// 灰度发布启用时的逻辑
-	env := getEnvFromHeader(c)
+	// 灰度发布启用时的逻辑：环境名全部取自配置（grayscale.defaultEnv / canaryEnv）
+	env := getEnvFromHeader(c, grayscale.DefaultEnv)
 	targetRules := hp.filterRulesWithFallback(rules, env, grayscale)
 	defer hp.objectPool.PutRules(targetRules)
 
@@ -339,13 +361,14 @@ func (hp *HTTPProxy) selectWithLoadBalancer(c *gin.Context, rules config.Routing
 	return target, selectedEnv
 }
 
-// filterRulesWithFallback 根据环境过滤规则，并提供回退逻辑
+// filterRulesWithFallback 根据环境过滤规则，并提供回退逻辑：
+// 当请求 canary 环境但不存在任何 canary 目标时，回退到默认（稳定）环境的目标集合
 func (hp *HTTPProxy) filterRulesWithFallback(rules config.RoutingRules, env string, grayscale config.Grayscale) config.RoutingRules {
-	filtered := hp.filterRules(rules, env)
+	filtered := hp.filterRules(rules, env, grayscale.CanaryEnv)
 	if len(filtered) == 0 && env == grayscale.CanaryEnv {
 		logger.Warn("No canary targets available, falling back to default env",
 			zap.String("path", rules[0].Target)) // 假设 rules 不为空
-		return hp.filterRules(rules, grayscale.DefaultEnv)
+		return hp.filterRules(rules, grayscale.DefaultEnv, grayscale.CanaryEnv)
 	}
 	return filtered
 }
@@ -397,11 +420,15 @@ func (hp *HTTPProxy) createErrorHandler(target string, span trace.Span) func(htt
 }
 
 // prepareFastHTTPRequest 准备 FastHTTP 请求
+//
+// target 是路由规则中配置的目标地址，可能带有 scheme（如 "http://127.0.0.1:8381"），
+// 也可能不带（如 "127.0.0.1:8381"）。历史实现直接拼接 "http://" + target + path，
+// 当 target 已带 scheme 时会得到 "http://http://127.0.0.1:8381/api/v1/user" 这样的
+// 非法 URI，fasthttp 会把 "http:" 当作主机名解析，导致后端收到的路径变成
+// "/127.0.0.1:8381/api/v1/user"（主机部分被错误地拼进了路径）。
+// 因此这里先规范化解析出 scheme 与 host，再拼接最终请求 URI。
 func (hp *HTTPProxy) prepareFastHTTPRequest(c *gin.Context, req *fasthttp.Request, target, env string) {
-	reqURI := "http://" + target + c.Request.URL.Path
-	if c.Request.URL.RawQuery != "" {
-		reqURI += "?" + c.Request.URL.RawQuery
-	}
+	reqURI := buildTargetURL(target, c.Request.URL.Path, c.Request.URL.RawQuery)
 	req.SetRequestURI(reqURI)
 	req.Header.SetMethod(c.Request.Method)
 
@@ -475,8 +502,8 @@ func WeightedRandomSelect(rules config.RoutingRules) *config.RoutingRule {
 		totalWeight += rule.Weight
 	}
 
-	// 随机选择
-	rand.Seed(time.Now().UnixNano()) // 初始化随机种子
+	// 随机选择（Go 1.20+ 全局随机源已自动加随机种子，无需也不应再调用 rand.Seed，
+	// 否则高频调用下用纳秒时间戳重复播种反而降低随机性）
 	randomWeight := rand.Intn(totalWeight)
 
 	// 根据权重区间选择目标
@@ -515,4 +542,45 @@ type closeNotifyResponseWriter struct {
 func (w *closeNotifyResponseWriter) CloseNotify() <-chan bool {
 	// 返回一个空通道即可，不会被使用到
 	return make(chan bool)
+}
+
+// buildTargetURL 根据目标地址、请求路径与查询串构造完整的转发 URI。
+//
+// 兼容两种 target 形式：
+//   - 带 scheme：   "http://127.0.0.1:8381"（配置文件中 HTTP 规则的写法）
+//   - 不带 scheme： "127.0.0.1:8381" 或 "example.com"（默认补 http://）
+//
+// 若 target 带有路径前缀（如 "http://example.com/base"），转发路径为
+// target 路径与请求路径经 SingleJoiningSlash 合并后的结果。
+func buildTargetURL(target, reqPath, rawQuery string) string {
+	// 不带 scheme 时补上默认的 http://，保证 url.Parse 能正确解析出 Host
+	normalized := target
+	if !strings.Contains(normalized, "://") {
+		normalized = "http://" + normalized
+	}
+
+	targetURL, err := url.Parse(normalized)
+	if err != nil || targetURL.Host == "" {
+		// 解析失败时退回到简单拼接，并记录日志，避免请求被静默丢弃
+		logger.Warn("Failed to parse proxy target, falling back to naive concatenation",
+			zap.String("target", target),
+			zap.Error(err))
+		fallback := normalized + reqPath
+		if rawQuery != "" {
+			fallback += "?" + rawQuery
+		}
+		return fallback
+	}
+
+	// 只取 scheme://host（必要时带上 target 自身的路径前缀），避免把主机部分拼进路径
+	base := targetURL.Scheme + "://" + targetURL.Host
+	fullPath := SingleJoiningSlash(targetURL.Path, reqPath)
+	if !strings.HasPrefix(fullPath, "/") {
+		fullPath = "/" + fullPath
+	}
+	reqURI := base + fullPath
+	if rawQuery != "" {
+		reqURI += "?" + rawQuery
+	}
+	return reqURI
 }

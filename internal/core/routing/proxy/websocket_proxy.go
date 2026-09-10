@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"strings"
 
 	"github.com/penwyp/mini-gateway/pkg/util"
 
@@ -131,25 +130,14 @@ func (wp *WebSocketProxy) createWebSocketHandler(rules config.RoutingRules, upgr
 			return
 		}
 
-		// 调整请求路径，去除 WebSocket 前缀
+		// 构造完整的转发目标 URL：按字面路径透传。
+		// 主流网关（Kong/APISIX/Nginx）的默认行为即为"配置路径 = 对外路径 =
+		// 透传路径"，不再剥离任何前缀；target 自身若带路径前缀则与之拼接。
 		originalPath := c.Request.URL.Path
-		wsPrefix := cfg.WebSocket.Prefix
-		adjustedPath := strings.TrimPrefix(originalPath, wsPrefix)
-		if adjustedPath == originalPath {
-			logger.Warn("Request path lacks WebSocket prefix, no adjustment applied",
-				zap.String("path", originalPath),
-				zap.String("prefix", wsPrefix))
-		} else {
-			logger.Info("Adjusted WebSocket path by removing prefix",
-				zap.String("originalPath", originalPath),
-				zap.String("adjustedPath", adjustedPath),
-				zap.String("prefix", wsPrefix))
-		}
 
-		// 构造完整的转发目标 URL
 		fullTarget := target
-		if adjustedPath != "" && adjustedPath != "/" {
-			targetURL.Path = path.Join(targetURL.Path, adjustedPath)
+		if originalPath != "" && originalPath != "/" {
+			targetURL.Path = path.Join(targetURL.Path, originalPath)
 			fullTarget = targetURL.String()
 		}
 		logger.Debug("Determined final WebSocket forwarding target",

@@ -27,7 +27,7 @@ websocket:
   enabled: true
   maxidleconns: 10
   idletimeout: 5m0s
-  prefix: /websocket
+  prefix: /websocket  # 已废弃：WS 路由按规则中的字面路径注册（如 /ws/chat 直连），此字段仅为兼容保留
 routing:
   rules:
     /api/v1/order:
@@ -70,7 +70,7 @@ routing:
       env: ""
       protocol: websocket
       healthcheckpath: /health
-  engine: trie_regex  # 路由引擎,trie,trie_regexp,regexp,gin
+  engine: trie_regex  # 路由引擎（兼容写法：gin、trie、trie-regexp/trie_regexp/trie_regex、regexp）
   loadbalancer: weighted_round_robin
   heartbeatinterval: 30
   grayscale:
@@ -82,7 +82,7 @@ security:
   authmode: jwt
   jwt:
     secret: change-to-your-secret-key
-    expiresin: 7200000
+    expiresin: 7200  # 单位：秒（7200 = 2 小时；原值 7200000 会被当作约 83 天，属于配置错误）
     enabled: true
   rbac:
     enabled: true
@@ -119,20 +119,20 @@ traffic:
     qps: 100          # 全局限流
     burst: 300
     algorithm: leaky_bucket
-    ip_limits:         # IP维度限流
+    ip_limits:         # IP维度限流（key 支持精确 IP 或 CIDR 网段；注意字段名必须是 enabled）
       "192.168.1.0/24":
         qps: 500
         burst: 1500
-        enable: true
-    route_limits:      # 路由维度限流
+        enabled: true
+    route_limits:      # 路由维度限流（key 支持精确路径或路径前缀；字段名必须是 enabled）
       "/api/v1/user":
         qps: 800
         burst: 2000
-        enable: true
+        enabled: true
       "/api/v1/order":
         qps: 600
         burst: 1800
-        enable: true
+        enabled: true
   breaker:
     enabled: true
     errorrate: 0.5

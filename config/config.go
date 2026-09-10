@@ -99,10 +99,12 @@ func InitConfig() *ConfigManager {
 			os.Exit(1)
 		}
 
-		if err := viper.Unmarshal(newCfg); err != nil {
-			logger.Error("Failed to reload configuration", zap.Error(err))
-			return
-		}
+		// 注意：历史上这里还有一句 viper.Unmarshal(newCfg)（包级全局 viper 实例）。
+		// 该全局实例从未加载过任何配置文件，调用它会用零值/默认值覆盖掉
+		// 上面刚从文件解析出的 newCfg，使热更新后的配置被清空（表现为
+		// "gRPC is enabled but no gRPC routing rules are configured" 等校验错误）。
+		// 因此已删除该错误调用，newCfg 仅以 newV 的解析结果为准。
+
 		if err := validateGRPCConfig(newCfg); err != nil {
 			logger.Error("gRPC configuration validation failed on reload", zap.Error(err))
 			return
@@ -173,7 +175,9 @@ type WebSocket struct {
 	Enabled      bool          `mapstructure:"enabled"`
 	MaxIdleConns int           `mapstructure:"maxIdleConns"`
 	IdleTimeout  time.Duration `mapstructure:"idleTimeout"`
-	Prefix       string        `mapstructure:"prefix"`
+	// Prefix 已废弃：WebSocket 路由现在按规则中的字面路径注册（/ws/chat 即可直连），
+	// 该字段仅保留用于兼容旧配置文件，不再参与路由匹配
+	Prefix string `mapstructure:"prefix"`
 }
 
 // GetWebSocketRules 获取 WebSocket 路由规则
@@ -524,12 +528,8 @@ func setDefaultValues(v *viper.Viper) {
 // validateWebSocketConfig 验证 WebSocket 配置
 func validateWebSocketConfig(cfg *Config) error {
 	if cfg.WebSocket.Enabled {
-		if cfg.WebSocket.Prefix == "" || len(cfg.WebSocket.Prefix) < 5 {
-			return fmt.Errorf("WebSocket prefix is empty or too short: %s", cfg.WebSocket.Prefix)
-		}
-		if strings.ContainsAny(cfg.WebSocket.Prefix, "..*?") {
-			return fmt.Errorf("WebSocket prefix contains invalid characters: %s", cfg.WebSocket.Prefix)
-		}
+		// 注意：WebSocket 路由自字面路径注册后，prefix 字段不再参与路由匹配
+		// （保留仅为兼容旧配置文件），此处不再对其做强校验
 
 		wsRules := cfg.Routing.GetWebSocketRules()
 		if len(wsRules) == 0 {
@@ -633,9 +633,19 @@ func (cm *ConfigManager) SaveConfigToFile(cfg *Config, filePath string) error {
 }
 
 // UpdateConfig 更新配置并通知监听者
+//
+// 通知通道是有缓冲的（容量 1）：当消费方（refreshConfig 协程）尚未处理完
+// 上一次刷新时，直接发送会阻塞调用方——而调用方往往是 HTTP 请求处理器
+// （如 /api/routes/add），阻塞会拖死在线请求。因此通道满时丢弃本次通知并
+// 记录 Warn；新配置已写入内存，消费方下次读取时拿到的就是最新值。
 func (cm *ConfigManager) UpdateConfig(cfg *Config) {
 	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
 	cm.config = cfg
-	cm.ConfigChan <- cfg
+	cm.mutex.Unlock()
+
+	select {
+	case cm.ConfigChan <- cfg:
+	default:
+		logger.Warn("Config channel full, skipping reload notification")
+	}
 }
