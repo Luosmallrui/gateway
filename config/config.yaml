@@ -3,6 +3,13 @@ server:
   ginmode: release
   pprofenabled: true # 是否启用 pprof 端点（挂在管理面端口，见 adminport）
   adminport: "9300"  # 管理面（Admin API）独立端口：路由管理/配置保存/熔断开关/status/pprof
+  tls:
+    enabled: false   # 数据面 HTTPS 终止开关；启用后用 openssl 生成证书即可：
+                     # openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+                     #   -keyout config/certs/server.key -out config/certs/server.crt -subj "/CN=localhost"
+                     # 证书文件变更会自动热加载，无需重启
+    certfile: config/certs/server.crt
+    keyfile: config/certs/server.key
 logger:
   level: debug
   filepath: logs/gateway.log
@@ -165,6 +172,9 @@ plugin:
   plugins:
   - log
   - ping
+  wasm:
+    enabled: true              # WASM 插件（跨平台，推荐；.so 插件在 Windows 不可用）
+    dir: bin/plugins-wasm      # 由 make build-wasm 产出
 performance:
   memorypool:
     enabled: true

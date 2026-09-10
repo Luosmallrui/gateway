@@ -40,7 +40,10 @@ type wrrState struct {
 	targets      []string // 目标地址列表
 	weights      []int    // 每个目标对应的权重
 	totalWeight  int      // 所有权重的总和
-	currentCount int      // 请求分发的计数器
+	currentCount int      // 请求分发的计数器（兜底轮询场景使用）
+	// currentWeights 平滑加权轮询（Nginx smooth WRR）的运行时权重，
+	// 与 targets/weights 按下标一一对应
+	currentWeights []int
 }
 
 // NewWeightedRoundRobin 创建并初始化 WeightedRoundRobin 实例
@@ -62,10 +65,11 @@ func NewWeightedRoundRobin(rules map[string][]TargetWeight) *WeightedRoundRobin 
 			totalWeight += rule.Weight
 		}
 		wrr.states[path] = &wrrState{
-			targets:      targets,
-			weights:      weights,
-			totalWeight:  totalWeight,
-			currentCount: -1, // 从 -1 开始，第一次递增后选择索引 0
+			targets:        targets,
+			weights:        weights,
+			totalWeight:    totalWeight,
+			currentCount:   -1, // 从 -1 开始，第一次递增后选择索引 0
+			currentWeights: make([]int, len(targetRules)), // 平滑 WRR 运行时权重，初始全 0
 		}
 	}
 	logger.Info("WeightedRoundRobin load balancer initialized",
@@ -124,22 +128,33 @@ func (wrr *WeightedRoundRobin) SelectTarget(targets []string, req *http.Request)
 		}
 
 		if effectiveTotal > 0 {
-			// 加权轮询选择（块式分配：按权重占比依次连续分配）
-			state.currentCount++
-			current := state.currentCount % effectiveTotal
-			cumulativeWeight := 0
+			// 平滑加权轮询（Nginx smooth weighted round-robin）：
+			// 每轮先给每个候选目标的运行时权重加上其配置权重，
+			// 选中运行时权重最大者，再将其运行时权重减去有效总权重。
+			// 与历史"块式分配"（前 50 个连续请求全打第一台）相比，
+			// 平滑算法把流量在时间轴上均匀摊开，避免后端被打点式冲击。
+			//
+			// 示例（权重 1:2:3，总权重 6）的选择序列：
+			//   t3 t2 t3 t1 t2 t3 | t3 t2 t3 t1 t2 t3 | ...
+			// 每个周期内严格按 1:2:3 分配且分布均匀。
+			bestIdx := -1
+			bestWeight := 0
 			for _, i := range validIdx {
-				cumulativeWeight += state.weights[i]
-				if current < cumulativeWeight {
-					target := state.targets[i]
-					span.SetAttributes(attribute.String("selected_target", target))
-					logger.Debug("Selected target using weighted round-robin",
-						zap.String("path", path),
-						zap.String("target", target),
-						zap.Int("weight", state.weights[i]))
-					return target
+				state.currentWeights[i] += state.weights[i]
+				if bestIdx == -1 || state.currentWeights[i] > bestWeight {
+					bestIdx = i
+					bestWeight = state.currentWeights[i]
 				}
 			}
+			state.currentWeights[bestIdx] -= effectiveTotal
+
+			target := state.targets[bestIdx]
+			span.SetAttributes(attribute.String("selected_target", target))
+			logger.Debug("Selected target using smooth weighted round-robin",
+				zap.String("path", path),
+				zap.String("target", target),
+				zap.Int("weight", state.weights[bestIdx]))
+			return target
 		}
 		// 候选目标与预定义规则无交集（或有效权重为 0）时，
 		// 落入下方的简单轮询兜底逻辑

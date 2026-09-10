@@ -445,7 +445,8 @@ func (s *Server) setupMiddleware(cfg *config.Config) {
 
 	s.Router.Use(middleware.CacheMiddleware()) // 启用缓存中间件
 
-	plugins.LoadPlugins(s.Router, cfg) // 加载自定义插件
+	plugins.LoadPlugins(s.Router, cfg)     // 加载 Go 原生插件（.so，仅 Linux/macOS）
+	plugins.LoadWasmPlugins(s.Router, cfg) // 加载 WASM 插件（.wasm，跨平台）
 
 	if cfg.Middleware.IPAcl {
 		security.InitIPRules(cfg)
@@ -458,9 +459,11 @@ func (s *Server) setupMiddleware(cfg *config.Config) {
 	if cfg.Middleware.RateLimit {
 		switch cfg.Traffic.RateLimit.Algorithm {
 		case "token_bucket":
-			s.Router.Use(traffic.TokenBucketRateLimit()) // 令牌桶限流
+			s.Router.Use(traffic.TokenBucketRateLimit()) // 令牌桶限流（单机内存态）
 		case "leaky_bucket":
-			s.Router.Use(traffic.LeakyBucketRateLimit()) // 漏桶限流
+			s.Router.Use(traffic.LeakyBucketRateLimit()) // 漏桶限流（单机内存态）
+		case "redis":
+			s.Router.Use(traffic.RedisRateLimit()) // 分布式限流（Redis 共享计数，多实例精确）
 		default:
 			logger.Error("未知的限流算法", zap.String("algorithm", cfg.Traffic.RateLimit.Algorithm))
 			os.Exit(1)
@@ -536,6 +539,23 @@ func (s *Server) start() {
 		MaxHeaderBytes:    1 << 20, // 1MB，防止超大请求头耗尽内存
 	}
 	go func() {
+		// 数据面 TLS 终止：server.tls.enabled=true 时以 HTTPS 提供服务，
+		// 证书通过 GetCertificate 回调支持热更新（换证书不重启不断连）
+		tlsCfg, err := buildTLSConfig(cfg)
+		if err != nil {
+			logger.Error("加载 TLS 证书失败", zap.Error(err))
+			os.Exit(1)
+		}
+		if tlsCfg != nil {
+			s.HTTPServer.TLSConfig = tlsCfg
+			logger.Info("数据面 TLS 终止已启用", zap.String("address", listenAddr))
+			// 使用 GetCertificate 时证书/私钥文件参数传空
+			if err := s.HTTPServer.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+				logger.Error("启动 HTTPS 服务失败", zap.Error(err))
+				os.Exit(1)
+			}
+			return
+		}
 		if err := s.HTTPServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("启动服务失败", zap.Error(err))
 			os.Exit(1)

@@ -1,0 +1,13 @@
+# Docker 构建上下文排除清单
+.git
+bin
+logs
+.pids
+profiles
+test
+docs
+*.md
+!Readme.md
+.github
+scripts/dump_codes.sh
+a.md

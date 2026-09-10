@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -79,24 +80,29 @@ func InitConfig() *ConfigManager {
 		mutex:      sync.RWMutex{},
 	}
 
-	// 监听配置文件变化以实现热更新
-	v.WatchConfig()
-	v.OnConfigChange(func(e fsnotify.Event) {
-		logger.Info("Configuration file changed", zap.String("file", e.Name))
+	// 监听配置文件变化以实现热更新。
+	//
+	// 注意：不使用 viper.WatchConfig——其实现在收到配置文件的 Remove 事件
+	// 时会直接退出监听循环，而 sed -i、多数编辑器、K8s ConfigMap 更新都是
+	// "删除旧文件 + 重建/rename 替换"，第一次保存后热更新便永久失效
+	// （本机实测复现）。watchConfigFile 监听父目录、对事件防抖、
+	// 且不因 Remove 退出，覆盖上述全部替换方式。
+	go watchConfigFile("config/config.yaml", func() {
+		logger.Info("Configuration file changed")
 		newCfg := &Config{}
 
 		newV := viper.New()
-		newV.SetConfigFile(e.Name)
+		newV.SetConfigFile("config/config.yaml")
 		newV.SetConfigType("yaml")
 		setDefaultValues(newV)
 
 		if err := newV.ReadInConfig(); err != nil {
 			logger.Error("Failed to read configuration file", zap.Error(err))
-			os.Exit(1)
+			return // 热更新失败不应拖垮进程，保留旧配置
 		}
 		if err := newV.Unmarshal(newCfg); err != nil {
 			logger.Error("Failed to unmarshal configuration", zap.Error(err))
-			os.Exit(1)
+			return
 		}
 
 		// 注意：历史上这里还有一句 viper.Unmarshal(newCfg)（包级全局 viper 实例）。
@@ -130,6 +136,63 @@ func InitConfig() *ConfigManager {
 	return configMgr
 }
 
+// watchConfigFile 监听配置文件变化（对 viper.WatchConfig 的稳健替代实现）。
+// 监听父目录而非文件本身，文件被"删除后重建"（sed -i、编辑器保存、
+// ConfigMap 挂载更新）时监听依然存活；事件经 200ms 防抖合并，
+// 避免一次保存触发多次重载。
+func watchConfigFile(file string, onChange func()) {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		logger.Error("Failed to resolve config file path, hot reload disabled", zap.Error(err))
+		return
+	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		logger.Error("Failed to create config file watcher, hot reload disabled", zap.Error(err))
+		return
+	}
+	if err := watcher.Add(filepath.Dir(abs)); err != nil {
+		logger.Error("Failed to watch config directory, hot reload disabled", zap.Error(err))
+		return
+	}
+	logger.Info("Config file watcher started", zap.String("file", abs))
+
+	const debounce = 200 * time.Millisecond
+	var timer *time.Timer
+	var timerC <-chan time.Time
+
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if filepath.Clean(event.Name) != filepath.Clean(abs) {
+				continue // 只关心配置文件本身
+			}
+			// Remove 事件不处理：重建过程中文件会短暂消失，等待随后的
+			// Create/Write；监听循环永不因 Remove 退出（viper 的缺陷所在）
+			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+				continue
+			}
+			if timer != nil {
+				timer.Stop()
+			}
+			timer = time.NewTimer(debounce)
+			timerC = timer.C
+		case <-timerC:
+			timerC = nil
+			onChange()
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			logger.Warn("Config file watcher error", zap.Error(err))
+		}
+	}
+}
+
 // Grayscale 灰度发布配置
 type Grayscale struct {
 	Enabled        bool   `mapstructure:"enabled"`        // 是否启用灰度发布
@@ -140,8 +203,16 @@ type Grayscale struct {
 
 // Plugin 插件配置
 type Plugin struct {
-	Dir     string   `mapstructure:"dir"`     // 插件目录
+	Dir     string   `mapstructure:"dir"`     // Go 原生插件（.so）目录
 	Plugins []string `mapstructure:"plugins"` // 插件列表
+	// Wasm WASM 插件配置（wazero 运行时，跨平台，推荐）
+	Wasm WasmPlugin `mapstructure:"wasm"`
+}
+
+// WasmPlugin WASM 插件配置
+type WasmPlugin struct {
+	Enabled bool   `mapstructure:"enabled"`
+	Dir     string `mapstructure:"dir"` // .wasm 文件目录
 }
 
 // FileServer 文件服务器配置
@@ -309,6 +380,15 @@ type Server struct {
 	// 收敛到该端口并以 X-Admin-Token 鉴权，与数据面流量物理隔离
 	// （参考 Kong 的 8000/8001 分离设计）。
 	AdminPort string `mapstructure:"adminport"`
+	// TLS 数据面 HTTPS 终止配置
+	TLS TLS `mapstructure:"tls"`
+}
+
+// TLS 配置（数据面入站 HTTPS 终止）
+type TLS struct {
+	Enabled  bool   `mapstructure:"enabled"`
+	CertFile string `mapstructure:"certFile"`
+	KeyFile  string `mapstructure:"keyFile"`
 }
 
 // JWT JWT 认证配置
@@ -466,9 +546,14 @@ func setDefaultValues(v *viper.Viper) {
 	v.SetDefault("server.ginMode", "release")
 	v.SetDefault("server.pprofenabled", false)
 	v.SetDefault("server.adminPort", "9300")
+	v.SetDefault("server.tls.enabled", false)
+	v.SetDefault("server.tls.certFile", "config/certs/server.crt")
+	v.SetDefault("server.tls.keyFile", "config/certs/server.key")
 
 	v.SetDefault("plugin.dir", "bin/plugins")
 	v.SetDefault("plugin.plugins", []string{"log"})
+	v.SetDefault("plugin.wasm.enabled", false)
+	v.SetDefault("plugin.wasm.dir", "bin/plugins-wasm")
 
 	v.SetDefault("routing.engine", "gin")
 	v.SetDefault("routing.loadBalancer", "round-robin")

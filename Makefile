@@ -1,4 +1,11 @@
 # 项目基本信息
+# Windows Git Bash 的 make 会净化子进程环境（丢失 USERPROFILE/HOMEDRIVE），
+# 而 Windows 版 go 依赖 USERPROFILE 定位 GOPATH/模块缓存；
+# 统一把 SHELL 切到 bash，配方内需要的变量在各配方中显式恢复。
+ifeq ($(OS),Windows_NT)
+SHELL := bash
+endif
+
 BINARY_NAME = mini-gateway
 BIN_DIR = bin
 CMD_DIR = cmd/gateway
@@ -39,6 +46,13 @@ deps:
 build: deps build-plugins
 	@mkdir -p $(BIN_DIR)
 	$(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(BINARY_NAME) $(CMD_DIR)/main.go
+
+# WASM 插件可在任意平台交叉编译（wasip1），不受 -buildmode=plugin 限制。
+# 具体构建逻辑在 scripts/build_wasm.sh（内含 Windows 环境兼容处理）
+.PHONY: build-wasm
+build-wasm:
+	@chmod +x scripts/build_wasm.sh
+	@bash scripts/build_wasm.sh
 
 # Windows 的 Go 工具链不支持 -buildmode=plugin（无法产出 .so 插件），
 # 在 Windows 上跳过插件编译，避免整个 build 目标失败
