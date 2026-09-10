@@ -1,0 +1,16 @@
+# 构建产物
+bin/
+*.so
+
+# 日志
+logs/
+*.log
+
+# 系统文件
+.DS_Store
+
+# IDE
+.idea/
+
+# 性能分析
+profiles/
