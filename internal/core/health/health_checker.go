@@ -45,7 +45,19 @@ type HealthChecker struct {
 	cfg         *config.Config
 	cleanupCh   chan struct{}
 	ctx         context.Context
+
+	// 被动健康检查（类似 Envoy outlier detection）状态：
+	// 主动心跳之外，根据真实转发结果对目标做熔断剔除。
+	consecFails  map[string]int       // 目标 -> 连续转发失败次数（成功即清零）
+	ejectedUntil map[string]time.Time // 目标 -> 剔除截止时间（期间 IsHealthy 返回 false）
 }
+
+const (
+	// passiveEjectThreshold 触发被动剔除所需的连续转发失败次数
+	passiveEjectThreshold = 5
+	// passiveEjectDuration 每次被动剔除的时长，到期后自动放回试探
+	passiveEjectDuration = 10 * time.Second
+)
 
 // Redis key 前缀
 const (
@@ -83,10 +95,12 @@ func GetGlobalHealthChecker() *HealthChecker {
 func InitHealthChecker(cfg *config.Config) *HealthChecker {
 	logger.Info("Initializing health checker service")
 	checker := &HealthChecker{
-		healthPaths: make(map[string]string),
-		cfg:         cfg,
-		cleanupCh:   make(chan struct{}),
-		ctx:         context.Background(),
+		healthPaths:  make(map[string]string),
+		cfg:          cfg,
+		cleanupCh:    make(chan struct{}),
+		ctx:          context.Background(),
+		consecFails:  make(map[string]int),
+		ejectedUntil: make(map[string]time.Time),
 	}
 
 	// 清空 Redis 中所有健康检查和缓存相关键
@@ -539,11 +553,57 @@ func (h *HealthChecker) UpdateRequestCount(target string, success bool) {
 	}
 	stat.LastRequestTime = time.Now()
 
+	// 被动健康检查：按真实转发结果更新连续失败计数，
+	// 达到阈值则把目标剔除一段时间（期间不参与负载均衡）。
+	// 注意 Redis 不可用时 stat 为 nil 会直接 return，被动状态仅在
+	// 统计链路正常时维护——这是有意的 fail-open 设计。
+	if success {
+		h.consecFails[host] = 0
+	} else {
+		h.consecFails[host]++
+		if h.consecFails[host] >= passiveEjectThreshold {
+			h.ejectedUntil[host] = time.Now().Add(passiveEjectDuration)
+			h.consecFails[host] = 0 // 重置计数，剔除期结束后再重新累计
+			logger.Warn("Target ejected by passive health check",
+				zap.String("target", host),
+				zap.Duration("ejectDuration", passiveEjectDuration))
+		}
+	}
+
 	err = h.saveToRedis(host, stat)
 	if err != nil {
 		logger.Error("Failed to update target stats in Redis",
 			zap.String("target", host), zap.Error(err))
 	}
+}
+
+// IsHealthy 判断目标当前是否可参与负载均衡。
+//
+// 判定顺序（任一不满足即不健康）：
+//  1. 被动剔除：目标处于连续失败触发的剔除期内；
+//  2. 主动探测：心跳探测失败次数多于成功次数（与 /status 页
+//     getUnhealthyTargets 的口径一致）。
+//
+// 无统计数据（未开始探测 / Redis 不可用）时视为健康（fail-open），
+// 避免健康检查自身故障放大为全站 503。
+func (h *HealthChecker) IsHealthy(target string) bool {
+	host, err := NormalizeTargetHost(target)
+	if err != nil {
+		host = target // 规范化失败时按原值处理
+	}
+
+	h.mu.RLock()
+	until, ejected := h.ejectedUntil[host]
+	if ejected && time.Now().Before(until) {
+		h.mu.RUnlock()
+		return false
+	}
+	stat, err := h.loadFromRedis(host)
+	h.mu.RUnlock()
+	if err != nil || stat == nil {
+		return true // 无数据时 fail-open
+	}
+	return stat.ProbeFailureCount <= stat.ProbeSuccessCount
 }
 
 // ResetAllStats 重置所有后端目标的状态信息

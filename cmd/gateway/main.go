@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof" // 导入 pprof 包
@@ -82,6 +83,7 @@ type Server struct {
 	HTTPProxy      *proxy.HTTPProxy            // HTTP 代理
 	Handler        *atomicHandler              // 可热替换的请求处理器（热更新生效的关键）
 	HTTPServer     *http.Server                // 底层 HTTP 服务实例（用于优雅关闭）
+	AdminServer    *http.Server                // 管理面 HTTP 服务实例（独立端口 + 鉴权）
 }
 
 // initServer 初始化服务实例
@@ -122,21 +124,15 @@ func initServer(configMgr *config.ConfigManager) *Server {
 	return s
 }
 
-// setupRoutes 配置所有路由，简洁调用独立处理函数
+// setupRoutes 配置数据面的所有路由（仅保留公共端点与转发路由）
 func (s *Server) setupRoutes(cfg *config.Config) {
-	// 基本路由
+	// 公共端点：健康检查（供 K8s 探针等使用）与登录（获取 JWT 的入口）
 	s.Router.GET("/health", s.handleHealth) // 健康检查路由
-	s.Router.GET("/status", s.handleStatus) // 状态检查路由
 	s.Router.POST("/login", s.handleLogin)  // 登录路由
 
-	// 添加 pprof 调试路由
-	if cfg.Server.PprofEnabled { // 假设在 config 中添加了 PprofEnabled 字段
-		s.Router.GET("/debug/pprof/*profile", gin.WrapH(http.DefaultServeMux))
-		logger.Info("pprof endpoints enabled at /debug/pprof")
-	}
-
-	// 添加关闭熔断器的 API
-	s.Router.POST("/breaker/disable", traffic.DisableBreakerHandler)
+	// 注意：/status、pprof、路由管理、配置保存、熔断器开关等管理端点
+	// 已迁移到管理面（setupAdminRouter，独立端口 + X-Admin-Token 鉴权），
+	// 不再暴露在数据面端口上（参考 Kong 数据面 8000 / 管理面 8001 的分离设计）。
 
 	// Prometheus 监控路由
 	if cfg.Observability.Prometheus.Enabled {
@@ -147,18 +143,6 @@ func (s *Server) setupRoutes(cfg *config.Config) {
 	fileServerRouter := routing.NewFileServerRouter(cfg)
 	fileServerRouter.Setup(s.Router, cfg)
 
-	// 路由管理 API
-	routeGroup := s.Router.Group("/api/routes")
-	{
-		routeGroup.POST("/add", s.handleAddRoute)         // 添加路由
-		routeGroup.PUT("/update", s.handleUpdateRoute)    // 更新路由
-		routeGroup.DELETE("/delete", s.handleDeleteRoute) // 删除路由
-		routeGroup.GET("/list", s.handleListRoutes)       // 列出所有路由
-	}
-
-	// 保存配置 API
-	s.Router.POST("/api/config/save", s.handleSaveConfig)
-
 	// 动态路由
 	logger.Info("设置动态路由", zap.Any("routing_rules", cfg.Routing.Rules))
 	protected := s.Router.Group("/")
@@ -167,6 +151,57 @@ func (s *Server) setupRoutes(cfg *config.Config) {
 	}
 	routing.Setup(protected, s.HTTPProxy, cfg)
 	logger.Info("动态路由设置完成")
+}
+
+// setupAdminRouter 配置管理面（Admin API）路由器。
+// 管理端点统一收敛到独立端口并以 X-Admin-Token 鉴权，
+// 避免数据面端口暴露路由写操作与运行时内部信息（pprof/status）。
+func (s *Server) setupAdminRouter(cfg *config.Config) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(adminAuthMiddleware(cfg)) // 全部管理端点强制鉴权
+	r.LoadHTMLGlob("templates/*")   // /status 页面模板
+
+	r.GET("/status", s.handleStatus)                  // 状态大盘
+	r.POST("/breaker/disable", traffic.DisableBreakerHandler) // 关闭熔断器
+
+	// pprof 调试端点暴露运行时内部信息，仅允许在管理面开放
+	if cfg.Server.PprofEnabled {
+		r.GET("/debug/pprof/*profile", gin.WrapH(http.DefaultServeMux))
+		logger.Info("pprof endpoints enabled on admin port at /debug/pprof")
+	}
+
+	// 路由管理 API
+	routeGroup := r.Group("/api/routes")
+	{
+		routeGroup.POST("/add", s.handleAddRoute)         // 添加路由
+		routeGroup.PUT("/update", s.handleUpdateRoute)    // 更新路由
+		routeGroup.DELETE("/delete", s.handleDeleteRoute) // 删除路由
+		routeGroup.GET("/list", s.handleListRoutes)       // 列出所有路由
+	}
+
+	// 保存配置 API
+	r.POST("/api/config/save", s.handleSaveConfig)
+
+	return r
+}
+
+// adminAuthMiddleware 管理面鉴权中间件：
+// 校验请求头 X-Admin-Token 与配置值是否一致（常量时间比较，防时序侧信道）。
+// 配置为空时一律拒绝——管理面服务在主流程中也不会启动，这里是双保险。
+func adminAuthMiddleware(cfg *config.Config) gin.HandlerFunc {
+	expected := cfg.Security.Admin.Token
+	return func(c *gin.Context) {
+		token := c.GetHeader("X-Admin-Token")
+		if expected == "" || subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+			logger.Warn("管理面鉴权失败",
+				zap.String("clientIP", c.ClientIP()),
+				zap.String("path", c.Request.URL.Path))
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing admin token"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // handleHealth 处理健康检查请求
@@ -274,13 +309,18 @@ func (s *Server) handleLogin(c *gin.Context) {
 		return
 	}
 
-	if creds.Username != "admin" || creds.Password != "password" {
+	cfg := s.ConfigMgr.GetConfig()
+	// 凭据取自配置 security.admin（取代历史硬编码 admin/password）。
+	// 使用常量时间比较，避免通过响应时间侧信道逐字节猜测凭据。
+	expectedUser := cfg.Security.Admin.Username
+	expectedPass := cfg.Security.Admin.Password
+	userOK := subtle.ConstantTimeCompare([]byte(creds.Username), []byte(expectedUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(creds.Password), []byte(expectedPass)) == 1
+	if expectedPass == "" || !userOK || !passOK {
 		logger.Warn("登录失败", zap.String("username", creds.Username))
 		c.JSON(401, gin.H{"error": "Invalid credentials"})
 		return
 	}
-
-	cfg := s.ConfigMgr.GetConfig()
 	switch cfg.Security.AuthMode {
 	case "jwt":
 		token, err := security.GenerateToken(creds.Username)
@@ -480,9 +520,20 @@ func (s *Server) start() {
 
 	// 使用显式的 http.Server（而非 gin 的 Run 方法），Handler 指向可热替换的
 	// atomicHandler：这样配置刷新后重建的 Gin Engine 才能真正接管流量。
+	//
+	// 超时防护（防 Slowloris 等慢速攻击，主流网关的默认加固项）：
+	//   - ReadHeaderTimeout 限制请求头读取时长，是最关键的 Slowloris 防线；
+	//   - ReadTimeout 限制含请求体在内的整体读取时长；
+	//   - IdleTimeout 限制 keep-alive 空闲连接存活时长；
+	//   - 不设 WriteTimeout：长连接类响应（SSE/WebSocket 升级前的长等待）
+	//     会被写超时误杀，WebSocket 连接 hijack 后本就不受这些超时约束。
 	s.HTTPServer = &http.Server{
-		Addr:    listenAddr,
-		Handler: s.Handler,
+		Addr:              listenAddr,
+		Handler:           s.Handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1MB，防止超大请求头耗尽内存
 	}
 	go func() {
 		if err := s.HTTPServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -490,9 +541,42 @@ func (s *Server) start() {
 			os.Exit(1)
 		}
 	}()
+
+	// 启动管理面（Admin API）：独立端口 + X-Admin-Token 鉴权。
+	// 令牌未配置时不启动（secure by default），避免未鉴权暴露管理端点。
+	s.startAdminServer(cfg)
+
 	go StartMemoryMonitoring()
 
 	s.gracefulShutdown()
+}
+
+// startAdminServer 在独立端口启动管理面服务
+func (s *Server) startAdminServer(cfg *config.Config) {
+	if cfg.Security.Admin.Token == "" {
+		logger.Warn("管理面令牌（security.admin.token）未配置，Admin API 不启动")
+		return
+	}
+	if cfg.Server.AdminPort == "" {
+		logger.Warn("管理面端口（server.adminport）未配置，Admin API 不启动")
+		return
+	}
+
+	adminAddr := ":" + cfg.Server.AdminPort
+	s.AdminServer = &http.Server{
+		Addr:              adminAddr,
+		Handler:           s.setupAdminRouter(cfg),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	go func() {
+		logger.Info("管理面 Admin API 开始监听", zap.String("address", adminAddr))
+		if err := s.AdminServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("启动管理面服务失败", zap.Error(err))
+		}
+	}()
 }
 
 // logStartupInfo 记录服务启动信息
@@ -530,6 +614,13 @@ func (s *Server) gracefulShutdown() {
 		defer cancel()
 		if err := s.HTTPServer.Shutdown(ctx); err != nil {
 			logger.Error("关闭 HTTP 服务失败", zap.Error(err))
+		}
+	}
+	if s.AdminServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.AdminServer.Shutdown(ctx); err != nil {
+			logger.Error("关闭管理面服务失败", zap.Error(err))
 		}
 	}
 

@@ -1,7 +1,8 @@
 server:
   port: "8380"
   ginmode: release
-  pprofenabled: true # 新增：是否启用 pprof 端点
+  pprofenabled: true # 是否启用 pprof 端点（挂在管理面端口，见 adminport）
+  adminport: "9300"  # 管理面（Admin API）独立端口：路由管理/配置保存/熔断开关/status/pprof
 logger:
   level: debug
   filepath: logs/gateway.log
@@ -80,6 +81,10 @@ routing:
     canaryenv: canary
 security:
   authmode: jwt
+  admin:
+    token: dev-admin-token-change-me  # 管理面 API 令牌（请求头 X-Admin-Token）；生产环境务必修改
+    username: admin                   # /login 登录用户名（取代硬编码）
+    password: admin123-change-me      # /login 登录密码；生产环境务必修改并启用 HTTPS
   jwt:
     secret: change-to-your-secret-key
     expiresin: 7200  # 单位：秒（7200 = 2 小时；原值 7200000 会被当作约 83 天，属于配置错误）

@@ -304,6 +304,11 @@ type Server struct {
 	Port         string `mapstructure:"port"`
 	GinMode      string `mapstructure:"ginMode"`
 	PprofEnabled bool   `mapstructure:"pprofenabled"`
+	// AdminPort 管理面（Admin API）独立监听端口。
+	// 路由增删、配置保存、熔断器开关、/status、pprof 等管理端点全部
+	// 收敛到该端口并以 X-Admin-Token 鉴权，与数据面流量物理隔离
+	// （参考 Kong 的 8000/8001 分离设计）。
+	AdminPort string `mapstructure:"adminport"`
 }
 
 // JWT JWT 认证配置
@@ -315,12 +320,24 @@ type JWT struct {
 
 // Security 安全相关配置
 type Security struct {
-	AuthMode     string   `mapstructure:"authMode"`
-	JWT          JWT      `mapstructure:"jwt"`
-	RBAC         RBAC     `mapstructure:"rbac"`
-	IPBlacklist  []string `mapstructure:"ipBlacklist"`
-	IPWhitelist  []string `mapstructure:"ipWhitelist"`
-	IPUpdateMode string   `mapstructure:"ipUpdateMode"`
+	AuthMode     string        `mapstructure:"authMode"`
+	JWT          JWT           `mapstructure:"jwt"`
+	RBAC         RBAC          `mapstructure:"rbac"`
+	Admin        AdminSecurity `mapstructure:"admin"`
+	IPBlacklist  []string      `mapstructure:"ipBlacklist"`
+	IPWhitelist  []string      `mapstructure:"ipWhitelist"`
+	IPUpdateMode string        `mapstructure:"ipUpdateMode"`
+}
+
+// AdminSecurity 管理面与登录凭据配置
+type AdminSecurity struct {
+	// Token 管理面 API 的访问令牌（请求头 X-Admin-Token）。
+	// 为空时管理面服务不启动（secure by default），避免未鉴权暴露。
+	Token string `mapstructure:"token"`
+	// Username/Password 是 /login 的登录凭据（取代历史代码中
+	// 硬编码的 admin/password）。生产环境务必修改并启用 HTTPS。
+	Username string `mapstructure:"username"`
+	Password string `mapstructure:"password"`
 }
 
 // RBAC RBAC 权限配置
@@ -448,6 +465,7 @@ func setDefaultValues(v *viper.Viper) {
 	v.SetDefault("server.port", "8080")
 	v.SetDefault("server.ginMode", "release")
 	v.SetDefault("server.pprofenabled", false)
+	v.SetDefault("server.adminPort", "9300")
 
 	v.SetDefault("plugin.dir", "bin/plugins")
 	v.SetDefault("plugin.plugins", []string{"log"})
@@ -472,6 +490,10 @@ func setDefaultValues(v *viper.Viper) {
 	v.SetDefault("security.jwt.secret", "default-secret-key")
 	v.SetDefault("security.jwt.expiresIn", 3600)
 	v.SetDefault("security.authMode", "none")
+	// 管理面令牌默认置空：未显式配置时管理面服务不启动，避免未鉴权暴露
+	v.SetDefault("security.admin.token", "")
+	v.SetDefault("security.admin.username", "admin")
+	v.SetDefault("security.admin.password", "")
 	v.SetDefault("security.rbac.enabled", false)
 	v.SetDefault("security.rbac.modelPath", "config/data/rbac_model.conf")
 	v.SetDefault("security.rbac.policyPath", "config/data/rbac_policy.csv")

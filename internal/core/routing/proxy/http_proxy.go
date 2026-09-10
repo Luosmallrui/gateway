@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 )
@@ -335,6 +336,17 @@ func (hp *HTTPProxy) selectWithLoadBalancer(c *gin.Context, rules config.Routing
 	targets = hp.extractTargets(rules)
 	defer hp.objectPool.PutTargets(targets)
 
+	// 健康剔除：先把被健康检查（主动探测 + 被动熔断）判定为不可用的
+	// 目标从候选集中移除，避免负载均衡继续把流量打向故障节点。
+	// 全部不可用时返回空，由上层 handleNoTarget 返回 503（与 Envoy
+	// 的 "no healthy upstream" 行为一致）。
+	targets = filterHealthyTargets(targets)
+	if len(targets) == 0 {
+		logger.Warn("No healthy target available after health filtering",
+			zap.String("path", c.Request.URL.Path))
+		return "", ""
+	}
+
 	c.Request = c.Request.WithContext(ctx)
 
 	target := hp.loadBalancer.SelectTarget(targets, c.Request)
@@ -398,6 +410,9 @@ func handleProxyError(c *gin.Context, span trace.Span, target, msg string, err e
 func (hp *HTTPProxy) createDirector(targetURL *url.URL, env string) func(*http.Request) {
 	return func(req *http.Request) {
 		defaultDirector(targetURL)(req)
+		// 注入追踪上下文（traceparent/tracestate），否则后端服务产生的
+		// span 无法挂接到网关的调用链上，分布式追踪在网关这一跳断链
+		otel.GetTextMapPropagator().Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 		if env == canaryEnv {
 			req.Header.Set("X-Env", canaryEnv)
 		}
@@ -436,6 +451,13 @@ func (hp *HTTPProxy) prepareFastHTTPRequest(c *gin.Context, req *fasthttp.Reques
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
+	}
+	// 注入追踪上下文：先写入 MapCarrier 再落到 fasthttp 头
+	// （fasthttp 的 Header 不是 http.Header，无法直接用 HeaderCarrier）
+	traceHeaders := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(c.Request.Context(), traceHeaders)
+	for key, value := range traceHeaders {
+		req.Header.Set(key, value)
 	}
 	if env == canaryEnv {
 		req.Header.Set("X-Env", canaryEnv)

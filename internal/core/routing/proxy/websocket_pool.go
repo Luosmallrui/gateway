@@ -13,6 +13,11 @@ import (
 )
 
 // WebSocketPool 管理 WebSocket 连接池
+//
+// 已废弃（deprecated）：该池以 target 为键复用活跃 WebSocket 连接，
+// 多客户端共享同一后端连接会导致消息交错（串话）。代理转发已改为
+// "一客户端一后端连接"模型（见 WebSocketProxy），本类型仅保留以兼容
+// 既有测试与外部引用，新代码不应再使用。
 type WebSocketPool struct {
 	pool      map[string]*websocket.Conn // 目标地址到连接的映射
 	mu        sync.RWMutex               // 读写锁，确保并发安全

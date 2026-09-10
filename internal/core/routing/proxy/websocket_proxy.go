@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"time"
 
 	"github.com/penwyp/mini-gateway/pkg/util"
 
@@ -26,10 +27,16 @@ import (
 // websocketTracer 为 WebSocket 代理操作初始化追踪器
 var websocketTracer = otel.Tracer("proxy:websocket")
 
-// WebSocketProxy 管理 WebSocket 代理，包括连接池和负载均衡
+// WebSocketProxy 管理 WebSocket 代理，包括负载均衡
+//
+// 注意：本结构不再持有"后端连接池"。历史实现用 map[target]*websocket.Conn
+// 复用活跃的后端连接，导致多个客户端共享同一条后端连接双向转发——
+// 不同客户端的消息会在同一连接上交错（A 的消息可能推送给 B），属于串话 bug。
+// 主流网关（Kong/Envoy）对 WebSocket 一律采用"一客户端一后端连接"模型：
+// 连接是有状态的帧流，只能在连接建立参数层面复用，不能复用活跃连接本身。
 type WebSocketProxy struct {
-	pool *WebSocketPool            // WebSocket 连接池
-	lb   loadbalancer.LoadBalancer // 负载均衡器
+	lb     loadbalancer.LoadBalancer // 负载均衡器
+	dialer websocket.Dialer          // 后端拨号器（复用拨号参数，而非连接）
 }
 
 // NewWebSocketProxy 根据配置创建并初始化 WebSocketProxy 实例
@@ -42,8 +49,10 @@ func NewWebSocketProxy(cfg *config.Config) *WebSocketProxy {
 		lb = loadbalancer.NewRoundRobin() // 初始化失败时回退到轮询
 	}
 	return &WebSocketProxy{
-		pool: NewWebSocketPool(cfg),
-		lb:   lb,
+		lb: lb,
+		dialer: websocket.Dialer{
+			HandshakeTimeout: 10 * time.Second, // 后端握手超时，避免慢后端挂死客户端
+		},
 	}
 }
 
@@ -106,6 +115,16 @@ func (wp *WebSocketProxy) createWebSocketHandler(rules config.RoutingRules, upgr
 		for _, rule := range rules {
 			targets = append(targets, rule.Target)
 		}
+		// 健康剔除：负载均衡之前先过滤掉被健康检查判定为不可用的后端，
+		// 避免把流量继续打向已经故障的节点（全部不可用时返回空，走 503）
+		targets = filterHealthyTargets(targets)
+		if len(targets) == 0 {
+			connectSpan.SetStatus(codes.Error, "No healthy target")
+			logger.Warn("No healthy WebSocket target available",
+				zap.String("path", c.Request.URL.Path))
+			clientConn.WriteMessage(websocket.TextMessage, []byte("No healthy target"))
+			return
+		}
 		target := wp.lb.SelectTarget(targets, c.Request)
 		if target == "" {
 			connectSpan.SetStatus(codes.Error, "No available target")
@@ -143,8 +162,12 @@ func (wp *WebSocketProxy) createWebSocketHandler(rules config.RoutingRules, upgr
 		logger.Debug("Determined final WebSocket forwarding target",
 			zap.String("fullTarget", fullTarget))
 
-		// 从连接池获取或创建后端 WebSocket 连接
-		backendConn, err := wp.pool.GetConn(fullTarget)
+		// 为当前客户端拨号一条专属的后端连接（一客户端一后端连接）。
+		// 同时将追踪上下文（traceparent 等）注入握手请求头，
+		// 使后端服务能把 span 挂到网关的调用链上。
+		dialHeader := http.Header{}
+		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(dialHeader))
+		backendConn, _, err := wp.dialer.Dial(fullTarget, dialHeader)
 		if err != nil {
 			health.GetGlobalHealthChecker().UpdateRequestCount(target, false)
 			connectSpan.RecordError(err)
@@ -155,6 +178,7 @@ func (wp *WebSocketProxy) createWebSocketHandler(rules config.RoutingRules, upgr
 			clientConn.WriteMessage(websocket.TextMessage, []byte("Backend connection failed"))
 			return
 		}
+		defer backendConn.Close() // 客户端会话结束即关闭专属后端连接
 
 		// 双向转发客户端与后端之间的消息
 		errCh := make(chan error, 2)
@@ -200,8 +224,26 @@ func (wp *WebSocketProxy) forwardMessages(ctx context.Context, from, to *websock
 	}
 }
 
-// Close 关闭 WebSocket 代理并释放资源
+// Close 关闭 WebSocket 代理并释放资源。
+// 代理本身不再持有后端连接池（活跃连接随客户端会话生命周期创建与关闭），
+// 保留该方法仅为兼容既有调用方。
 func (wp *WebSocketProxy) Close() {
-	wp.pool.Close()
 	logger.Info("WebSocket proxy closed successfully")
+}
+
+// filterHealthyTargets 过滤掉被健康检查判定为不可用的目标。
+// 全部不可用或健康检查器未初始化时返回原列表语义由调用方处理：
+// 这里在全部不可用时返回空切片，由调用方决定返回 503。
+func filterHealthyTargets(targets []string) []string {
+	checker := health.GetGlobalHealthChecker()
+	if checker == nil {
+		return targets // 健康检查未启用时 fail-open，不过滤
+	}
+	healthy := targets[:0] // 复用底层数组，仅保留健康目标
+	for _, t := range targets {
+		if checker.IsHealthy(t) {
+			healthy = append(healthy, t)
+		}
+	}
+	return healthy
 }
